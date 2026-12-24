@@ -1,0 +1,685 @@
+name: Krutyashka iPhone
+on:
+  push:
+    paths:
+      - '.github/workflows/*.yml'
+      - '.github/workflows/*.yaml'
+  workflow_dispatch:
+permissions: {}
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 12
+    steps:
+      - name: Prepare app sources
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > Server.swift <<'END_OF_SOURCE'
+          import Foundation
+
+          struct Server {
+              let root: URL
+
+              init?(_ raw: String) {
+                  let input = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                  let value = input.contains("://") ? input : "https://" + input
+                  guard !input.isEmpty, !value.contains("\\"), !value.contains("%"),
+                        var parts = URLComponents(string: value),
+                        parts.scheme?.lowercased() == "https",
+                        let host = parts.host?.lowercased(), !host.isEmpty,
+                        host != "localhost", !host.hasSuffix(".localhost"),
+                        !host.hasPrefix("127."), !["::1", "[::1]", "0.0.0.0"].contains(host),
+                        parts.user == nil, parts.password == nil, parts.query == nil, parts.fragment == nil,
+                        ["", "/"].contains(parts.path), (1...65535).contains(parts.port ?? 443),
+                        host.range(of: #"^[a-z0-9.-]+$"#, options: .regularExpression) != nil,
+                        !host.contains(".."), !host.hasPrefix("."), !host.hasSuffix(".")
+                  else { return nil }
+                  parts.scheme = "https"
+                  parts.host = host
+                  parts.path = "/"
+                  if parts.port == 443 { parts.port = nil }
+                  guard let url = parts.url else { return nil }
+                  root = url
+              }
+
+              var name: String { (root.host ?? "") + (root.port.map { ":\($0)" } ?? "") }
+              var configURL: URL { root.appendingPathComponent("api/config") }
+
+              func owns(_ url: URL?) -> Bool {
+                  guard let url, url.scheme?.lowercased() == "https",
+                        url.user == nil, url.password == nil else { return false }
+                  return url.host?.lowercased() == root.host && (url.port ?? 443) == (root.port ?? 443)
+              }
+
+              func acceptsFile(_ url: URL?) -> Bool {
+                  guard let url else { return false }
+                  if url.scheme == "blob" { return owns(URL(string: String(url.absoluteString.dropFirst(5)))) }
+                  return owns(url)
+              }
+          }
+
+          struct ServerInfo: Decodable {
+              let version: String
+              let build: String
+              let restricted: Bool
+              static func parse(_ data: Data) -> ServerInfo? {
+                  guard data.count <= 32768, let info = try? JSONDecoder().decode(Self.self, from: data),
+                        !info.build.isEmpty, !info.version.isEmpty else { return nil }
+                  return info
+              }
+          }
+          END_OF_SOURCE
+          cat > Tests.swift <<'END_OF_SOURCE'
+          import Foundation
+
+          @main
+          struct Tests {
+              static func main() {
+                  let site = Server("  Chat.Example.org:443/  ")!
+                  precondition(site.configURL.absoluteString == "https://chat.example.org/api/config")
+                  precondition(site.owns(URL(string: "https://chat.example.org:443/api/files/a/b")))
+                  precondition(!site.owns(URL(string: "https://chat.example.org:3443/")))
+                  precondition(!site.owns(URL(string: "https://chat.example.org.other.example/")))
+                  precondition(site.acceptsFile(URL(string: "blob:https://chat.example.org/f")))
+                  precondition(!site.acceptsFile(URL(string: "blob:https://another.example/f")))
+                  precondition(Server("https://chat.example.org:3443")!.name == "chat.example.org:3443")
+                  for bad in ["", "http://example.org", "localhost:3000", "127.0.0.1",
+                              "https://user@chat.example.org", "chat.example.org/path", "example.org?x=1",
+                              "example.org#chat", "file:///tmp", "chat.example.org:70000"] {
+                      precondition(Server(bad) == nil, bad)
+                  }
+                  let config = #"{"version":"18.0.0","build":"20261224-180","restricted":false}"#
+                  precondition(ServerInfo.parse(Data(config.utf8))?.version == "18.0.0")
+                  precondition(ServerInfo.parse(Data("<html>".utf8)) == nil)
+                  precondition(ServerInfo.parse(Data("{}".utf8)) == nil)
+                  print("Server checks passed")
+              }
+          }
+          END_OF_SOURCE
+          cat > make_info.py <<'END_OF_SOURCE'
+          from pathlib import Path
+          import os, plistlib
+          app = Path('Payload/Krutyashka.app')
+          app.mkdir(exist_ok=True, parents=True)
+          icons = ['Icon60', 'Icon40']
+          info = dict(
+              CFBundleDisplayName='Крутяшка', CFBundleName='Krutyashka',
+              CFBundleExecutable='Krutyashka', CFBundlePackageType='APPL',
+              CFBundleIdentifier='io.krutyashka.universe.ios',
+              CFBundleVersion=str(int(os.getenv('GITHUB_RUN_NUMBER','1'))),
+              CFBundleShortVersionString='18.0.0', CFBundleInfoDictionaryVersion='6.0',
+              CFBundleDevelopmentRegion='ru', CFBundleLocalizations=['ru'],
+              CFBundleSupportedPlatforms=['iPhoneOS'], MinimumOSVersion='16.4',
+              UIDeviceFamily=[1], LSRequiresIPhoneOS=True, UIRequiredDeviceCapabilities=['arm64'],
+              CFBundleIcons=dict(CFBundlePrimaryIcon=dict(CFBundleIconFiles=icons)),
+              CFBundleIconFiles=icons, UILaunchScreen={},
+              UIApplicationSceneManifest=dict(UIApplicationSupportsMultipleScenes=False, UISceneConfigurations={}),
+              UISupportedInterfaceOrientations=['UIInterfaceOrientationPortrait'],
+              NSCameraUsageDescription='Камера нужна для видеозвонков, фотографий и видеосообщений.',
+              NSMicrophoneUsageDescription='Микрофон нужен для звонков и голосовых сообщений.',
+              NSPhotoLibraryUsageDescription='Выбери фотографии и видео для отправки в чат.',
+              NSPhotoLibraryAddUsageDescription='Сохраняй выбранные фотографии и видео из чата.',
+              NSLocalNetworkUsageDescription='Для подключения к твоему серверу Крутяшки в домашней сети.'
+          )
+          (app/'Info.plist').write_bytes(plistlib.dumps(info, fmt=plistlib.FMT_BINARY))
+          END_OF_SOURCE
+          cat > build.sh <<'END_OF_SOURCE'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          cd "$(dirname "$0")"
+          work=$(mktemp -d)
+          trap 'rm -rf "$work"' EXIT
+          cp Server.swift Tests.swift App.swift Mark.png make_info.py "$work/"
+          output="$PWD/Krutyashka.ipa"
+          cd "$work"
+          xcodebuild -version
+          xcrun --sdk macosx swiftc -swift-version 5 -parse-as-library Server.swift Tests.swift -o check
+          ./check
+          python3 make_info.py
+          app=Payload/Krutyashka.app
+          plutil -lint "$app/Info.plist"
+          cp Mark.png "$app/Mark.png"
+          cp Mark.png "$app/Icon60@3x.png"
+          sips -z 120 120 Mark.png --out "$app/Icon60@2x.png" >/dev/null
+          cp "$app/Icon60@2x.png" "$app/Icon40@3x.png"
+          sips -z 80 80 Mark.png --out "$app/Icon40@2x.png" >/dev/null
+          sdk=$(xcrun --sdk iphoneos --show-sdk-path)
+          xcrun --sdk iphoneos swiftc -swift-version 5 -parse-as-library -O -whole-module-optimization \
+              -sdk "$sdk" -target arm64-apple-ios16.4 -module-name Krutyashka \
+              -framework Foundation -framework UIKit -framework WebKit \
+              Server.swift App.swift -o "$app/Krutyashka"
+          if codesign -d "$app/Krutyashka" >/dev/null 2>&1; then
+              codesign --remove-signature "$app/Krutyashka"
+          fi
+          chmod 755 "$app/Krutyashka"
+          xcrun lipo -verify_arch arm64 "$app/Krutyashka"
+          xcrun vtool -show-build "$app/Krutyashka" | tee build-info.txt
+          grep -Eiq 'platform[[:space:]]+(IOS|2)[[:space:]]*$' build-info.txt
+          zip -qr Krutyashka.ipa Payload
+          unzip -tq Krutyashka.ipa
+          python3 - <<'PY'
+          import plistlib, zipfile, stat
+          base = "Payload/Krutyashka.app/"
+          with zipfile.ZipFile("Krutyashka.ipa") as z:
+              info = plistlib.loads(z.read(base+"Info.plist"))
+              executable = z.getinfo(base+info["CFBundleExecutable"])
+              assert executable.file_size > 16384 and (executable.external_attr >> 16) & stat.S_IXUSR
+              assert info["UIDeviceFamily"] == [1] and info["CFBundleSupportedPlatforms"] == ["iPhoneOS"]
+              for name in info["CFBundleIconFiles"]:
+                  for scale in ["2x","3x"]:
+                      assert z.read(base+name+"@"+scale+".png").startswith(b"\x89PNG")
+              print("IPA structure OK")
+          PY
+          cp Krutyashka.ipa "$output"
+          END_OF_SOURCE
+          python3 -c 'import sys,base64;sys.stdout.buffer.write(base64.b64decode(sys.stdin.read()))' > Mark.png <<'END_PNG'
+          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
+          Y+P/pBXuEjAfqUUAAAAASUVORK5CYII=
+          END_PNG
+      - name: Write Swift code 1
+        shell: bash
+        run: |
+          cat > App.swift <<'END_SWIFT'
+          import UIKit
+          import WebKit
+
+          @main
+          final class AppDelegate: UIResponder, UIApplicationDelegate {
+              func application(_ application: UIApplication, configurationForConnecting session: UISceneSession,
+                               options: UIScene.ConnectionOptions) -> UISceneConfiguration {
+                  let config = UISceneConfiguration(name: nil, sessionRole: session.role)
+                  config.delegateClass = SceneDelegate.self
+                  return config
+              }
+          }
+
+          final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
+              var window: UIWindow?
+              func scene(_ scene: UIScene, willConnectTo session: UISceneSession, options: UIScene.ConnectionOptions) {
+                  guard let scene = scene as? UIWindowScene else { return }
+                  let window = UIWindow(windowScene: scene)
+                  window.rootViewController = Messenger()
+                  self.window = window
+                  window.makeKeyAndVisible()
+              }
+          }
+
+          private final class NoRedirect: NSObject, URLSessionTaskDelegate {
+              func urlSession(_ session: URLSession, task: URLSessionTask,
+                              willPerformHTTPRedirection response: HTTPURLResponse,
+                              newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
+                  completionHandler(nil)
+              }
+          }
+
+          final class Messenger: UIViewController, WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate, UITextFieldDelegate {
+              private let key = "chatServer"
+              private let accent = UIColor(red: 0.42, green: 0.30, blue: 0.92, alpha: 1)
+              private let address = UITextField()
+              private let status = UILabel()
+              private let connect = UIButton(type: .system)
+              private let setup = UIScrollView()
+              private let chat = UIView()
+              private let barTitle = UILabel()
+              private let tools = UIButton(type: .system)
+              private var site: Server?
+              private var web: WKWebView?
+              private var probe: Task<Void, Never>?
+              private var transfers: [ObjectIdentifier: URL] = [:]
+              private let inbox = FileManager.default.temporaryDirectory.appendingPathComponent("ChatDownloads")
+              private lazy var session = URLSession(configuration: .ephemeral, delegate: NoRedirect(), delegateQueue: nil)
+
+              override func viewDidLoad() {
+                  super.viewDidLoad()
+                  view.tintColor = accent
+                  view.backgroundColor = .systemBackground
+                  try? FileManager.default.removeItem(at: inbox)
+                  setup.keyboardDismissMode = .interactive
+                  setup.alwaysBounceVertical = true
+                  for panel in [chat, setup] {
+                      panel.translatesAutoresizingMaskIntoConstraints = false
+                      view.addSubview(panel)
+                      let safe = view.safeAreaLayoutGuide
+                      NSLayoutConstraint.activate([
+                          panel.topAnchor.constraint(equalTo: safe.topAnchor),
+                          panel.leadingAnchor.constraint(equalTo: safe.leadingAnchor),
+                          panel.trailingAnchor.constraint(equalTo: safe.trailingAnchor),
+                          panel.bottomAnchor.constraint(equalTo: view.keyboardLayoutGuide.topAnchor)
+                      ])
+                  }
+                  buildSetup()
+                  buildBar()
+                  chat.isHidden = true
+                  if let saved = UserDefaults.standard.string(forKey: key) {
+                      address.text = saved
+                      start()
+                  }
+              }
+
+              private func buildSetup() {
+                  let content = UIView()
+                  content.translatesAutoresizingMaskIntoConstraints = false
+                  setup.addSubview(content)
+                  let logo = UIImageView(image: UIImage(named: "Mark"))
+                  logo.contentMode = .scaleAspectFit
+                  logo.heightAnchor.constraint(equalToConstant: 84).isActive = true
+                  let title = UILabel()
+                  title.text = "Крутяшка"
+                  title.font = .systemFont(ofSize: 34, weight: .heavy)
+                  title.textAlignment = .center
+                  let caption = UILabel()
+                  caption.text = "U N I V E R S E    ·    1 8 . 0"
+                  caption.font = .systemFont(ofSize: 12, weight: .bold)
+                  caption.textColor = accent
+                  caption.textAlignment = .center
+                  let label = UILabel()
+                  label.text = "Адрес сервера"
+                  label.font = .preferredFont(forTextStyle: .headline)
+                  address.placeholder = "https://chat.example.org"
+                  address.accessibilityLabel = "Адрес сервера Крутяшки"
+                  address.keyboardType = .URL
+                  address.autocapitalizationType = .none
+                  address.autocorrectionType = .no
+                  address.spellCheckingType = .no
+                  address.returnKeyType = .go
+                  address.clearButtonMode = .whileEditing
+                  address.delegate = self
+                  address.backgroundColor = .secondarySystemBackground
+                  address.layer.cornerRadius = 14
+                  address.leftView = UIView(frame: CGRect(x: 0, y: 0, width: 14, height: 1))
+                  address.leftViewMode = .always
+                  address.heightAnchor.constraint(equalToConstant: 52).isActive = true
+                  let help = UILabel()
+                  help.text = "Укажи доверенный HTTPS-адрес, по которому открываешь мессенджер в браузере. На iPhone адрес localhost ведёт на сам телефон."
+                  help.numberOfLines = 0
+                  help.font = .preferredFont(forTextStyle: .footnote)
+                  help.textColor = .secondaryLabel
+                  var button = UIButton.Configuration.filled()
+                  button.title = "Подключиться"
+                  button.baseBackgroundColor = accent
+                  button.cornerStyle = .large
+                  button.imagePadding = 10
+                  connect.configuration = button
+                  connect.heightAnchor.constraint(greaterThanOrEqualToConstant: 52).isActive = true
+                  connect.addTarget(self, action: #selector(start), for: .touchUpInside)
+                  status.numberOfLines = 0
+                  status.textAlignment = .center
+                  status.font = .preferredFont(forTextStyle: .subheadline)
+                  status.textColor = .systemRed
+                  status.accessibilityTraits = .updatesFrequently
+                  let stack = UIStackView(arrangedSubviews: [logo, title, caption, label, address, help, connect, status])
+                  stack.axis = .vertical
+                  stack.spacing = 12
+                  stack.setCustomSpacing(2, after: title)
+                  stack.setCustomSpacing(36, after: caption)
+                  stack.setCustomSpacing(22, after: help)
+                  stack.translatesAutoresizingMaskIntoConstraints = false
+                  content.addSubview(stack)
+                  let layout = setup.contentLayoutGuide
+                  let fit = content.heightAnchor.constraint(equalTo: setup.frameLayoutGuide.heightAnchor)
+                  fit.priority = .defaultLow
+                  NSLayoutConstraint.activate([
+                      content.topAnchor.constraint(equalTo: layout.topAnchor),
+                      content.bottomAnchor.constraint(equalTo: layout.bottomAnchor),
+                      content.leadingAnchor.constraint(equalTo: layout.leadingAnchor),
+                      content.trailingAnchor.constraint(equalTo: layout.trailingAnchor),
+                      content.widthAnchor.constraint(equalTo: setup.frameLayoutGuide.widthAnchor),
+                      content.heightAnchor.constraint(greaterThanOrEqualTo: setup.frameLayoutGuide.heightAnchor), fit,
+                      stack.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 24),
+                      stack.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -24),
+                      stack.centerYAnchor.constraint(equalTo: content.centerYAnchor),
+                      stack.topAnchor.constraint(greaterThanOrEqualTo: content.topAnchor, constant: 18),
+                      stack.bottomAnchor.constraint(lessThanOrEqualTo: content.bottomAnchor, constant: -18)
+                  ])
+              }
+
+              private func buildBar() {
+                  let bolt = UIImageView(image: UIImage(systemName: "bolt.fill"))
+                  bolt.contentMode = .scaleAspectFit
+                  bolt.widthAnchor.constraint(equalToConstant: 18).isActive = true
+                  barTitle.font = .systemFont(ofSize: 13, weight: .semibold)
+                  barTitle.textColor = .secondaryLabel
+                  barTitle.lineBreakMode = .byTruncatingMiddle
+          END_SWIFT
+      - name: Write Swift code 2
+        shell: bash
+        run: |
+          cat >> App.swift <<'END_SWIFT'
+                  tools.setImage(UIImage(systemName: "ellipsis.circle"), for: .normal)
+                  tools.accessibilityLabel = "Настройки подключения"
+                  tools.widthAnchor.constraint(equalToConstant: 44).isActive = true
+                  tools.showsMenuAsPrimaryAction = true
+                  tools.menu = UIMenu(children: [
+                      UIAction(title: "Обновить", image: UIImage(systemName: "arrow.clockwise")) { [weak self] _ in
+                          self?.web?.reloadFromOrigin()
+                      },
+                      UIAction(title: "Сменить сервер", image: UIImage(systemName: "network")) { [weak self] _ in
+                          self?.ask("Сменить сервер?", "Звонок и незавершённые передачи прервутся. Вход на прежнем сервере сохранится.", "Продолжить") { ok in
+                              if ok { self?.settings() }
+                          }
+                      }
+                  ])
+                  let bar = UIStackView(arrangedSubviews: [bolt, barTitle, tools])
+                  bar.translatesAutoresizingMaskIntoConstraints = false
+                  bar.spacing = 7
+                  chat.addSubview(bar)
+                  NSLayoutConstraint.activate([
+                      bar.topAnchor.constraint(equalTo: chat.topAnchor),
+                      bar.leadingAnchor.constraint(equalTo: chat.leadingAnchor, constant: 14),
+                      bar.trailingAnchor.constraint(equalTo: chat.trailingAnchor, constant: -4),
+                      bar.heightAnchor.constraint(equalToConstant: 44)
+                  ])
+              }
+
+              func textFieldShouldReturn(_ textField: UITextField) -> Bool {
+                  start()
+                  return false
+              }
+
+              private func busy(_ flag: Bool) {
+                  address.isEnabled = !flag
+                  connect.isEnabled = !flag
+                  connect.configuration?.showsActivityIndicator = flag
+                  connect.configuration?.title = flag ? "Проверяем сервер…" : "Подключиться"
+              }
+
+              @objc private func start() {
+                  guard connect.isEnabled else { return }
+                  view.endEditing(true)
+                  guard let target = Server(address.text ?? "") else {
+                      status.text = "Введи адрес сайта без пути, например https://chat.example.org"
+                      return
+                  }
+                  status.text = nil
+                  busy(true)
+                  probe = Task { [weak self] in
+                      guard let self else { return }
+                      defer { self.busy(false) }
+                      do {
+                          let request = URLRequest(url: target.configURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 12)
+                          let (data, response) = try await self.session.data(for: request)
+                          guard let http = response as? HTTPURLResponse, http.statusCode == 200,
+                                target.owns(http.url), let info = ServerInfo.parse(data) else {
+                              self.status.text = "Сервер не вернул настройки Крутяшки. Проверь адрес и путь /api/config."
+                              return
+                          }
+                          self.open(target, info)
+                      } catch {
+                          self.status.text = "Не удалось подключиться. Проверь адрес в Safari.\n" + error.localizedDescription
+                      }
+                  }
+              }
+
+              private func settings(_ message: String? = nil) {
+                  web?.navigationDelegate = nil
+                  web?.uiDelegate = nil
+                  web?.stopLoading()
+                  web?.removeFromSuperview()
+                  web = nil
+                  site = nil
+                  UserDefaults.standard.removeObject(forKey: key)
+                  status.text = message
+                  chat.isHidden = true
+                  setup.isHidden = false
+              }
+
+              private func open(_ target: Server, _ info: ServerInfo) {
+                  let config = WKWebViewConfiguration()
+                  config.websiteDataStore = .default()
+                  config.allowsInlineMediaPlayback = true
+                  config.allowsPictureInPictureMediaPlayback = true
+                  config.mediaTypesRequiringUserActionForPlayback = []
+                  config.applicationNameForUserAgent = "Krutyashka/18.0"
+                  let fix = """
+                  (() => {
+                    const css = document.createElement('style');
+                    css.textContent = 'input:not([type=checkbox]):not([type=radio]),textarea,select,[contenteditable=true]{font-size:16px!important}';
+                    document.head.appendChild(css);
+                    document.addEventListener('focusin', e => {
+                      if (e.target.matches('input,textarea,[contenteditable=true]'))
+                        setTimeout(() => { if (document.activeElement === e.target) e.target.scrollIntoView({block:'nearest'}); }, 350);
+                    });
+                  })();
+                  """
+                  config.userContentController.addUserScript(WKUserScript(source: fix, injectionTime: .atDocumentEnd, forMainFrameOnly: true))
+                  let page = WKWebView(frame: .zero, configuration: config)
+                  page.navigationDelegate = self
+                  page.uiDelegate = self
+                  page.scrollView.contentInsetAdjustmentBehavior = .never
+                  page.scrollView.bounces = false
+                  page.translatesAutoresizingMaskIntoConstraints = false
+                  chat.addSubview(page)
+                  NSLayoutConstraint.activate([
+                      page.topAnchor.constraint(equalTo: tools.bottomAnchor),
+                      page.bottomAnchor.constraint(equalTo: chat.bottomAnchor),
+                      page.leadingAnchor.constraint(equalTo: chat.leadingAnchor),
+                      page.trailingAnchor.constraint(equalTo: chat.trailingAnchor)
+                  ])
+                  site = target
+                  web = page
+                  address.text = target.root.absoluteString
+                  barTitle.text = target.name + "  ·  " + String(info.version.prefix(14))
+                  setup.isHidden = true
+                  chat.isHidden = false
+                  page.load(URLRequest(url: target.root, timeoutInterval: 25))
+              }
+
+              func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+                  if webView === web, let site, site.owns(webView.url) {
+                      UserDefaults.standard.set(site.root.absoluteString, forKey: key)
+                  }
+              }
+
+              private func failed(_ page: WKWebView, _ error: Error) {
+                  let e = error as NSError
+                  guard page === web, !(e.domain == NSURLErrorDomain && e.code == NSURLErrorCancelled),
+                        !(e.domain == "WebKitErrorDomain" && e.code == 102) else { return }
+                  settings("Не удалось открыть мессенджер. " + error.localizedDescription)
+              }
+
+              func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+                  failed(webView, error)
+              }
+              func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+                  failed(webView, error)
+              }
+              func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+                  if webView === web { settings("iOS остановила страницу. Подключись ещё раз.") }
+              }
+
+              private func ask(_ title: String, _ text: String, _ action: String, reply: @escaping @MainActor @Sendable (Bool) -> Void) {
+                  guard presentedViewController == nil, view.window != nil else { reply(false); return }
+                  let dialog = UIAlertController(title: title, message: text, preferredStyle: .alert)
+                  dialog.addAction(UIAlertAction(title: "Отмена", style: .cancel) { _ in reply(false) })
+                  dialog.addAction(UIAlertAction(title: action, style: .default) { _ in reply(true) })
+                  present(dialog, animated: true)
+              }
+
+              func webView(_ webView: WKWebView, runJavaScriptConfirmPanelWithMessage message: String,
+                           initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping @MainActor @Sendable (Bool) -> Void) {
+                  guard frame.isMainFrame, site?.owns(webView.url) == true else { completionHandler(false); return }
+                  ask(site?.name ?? "Крутяшка", message, "ОК", reply: completionHandler)
+              }
+
+              func webView(_ webView: WKWebView, requestMediaCapturePermissionFor origin: WKSecurityOrigin,
+                           initiatedByFrame frame: WKFrameInfo, type: WKMediaCaptureType,
+                           decisionHandler: @escaping @MainActor @Sendable (WKPermissionDecision) -> Void) {
+                  let port = origin.port == 0 ? 443 : origin.port
+          END_SWIFT
+      - name: Write Swift code 3
+        shell: bash
+        run: |
+          cat >> App.swift <<'END_SWIFT'
+                  guard let site, frame.isMainFrame, site.owns(webView.url), origin.protocol == "https",
+                        origin.host.lowercased() == site.root.host, port == (site.root.port ?? 443)
+                  else { decisionHandler(.deny); return }
+                  decisionHandler(.prompt)
+              }
+
+              func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
+                           decisionHandler: @escaping @MainActor @Sendable (WKNavigationActionPolicy) -> Void) {
+                  guard let url = action.request.url, let site else { decisionHandler(.cancel); return }
+                  if action.shouldPerformDownload && site.acceptsFile(url) { decisionHandler(.download); return }
+                  if site.owns(url) {
+                      if action.targetFrame == nil {
+                          decisionHandler(.cancel)
+                          webView.load(action.request)
+                      } else { decisionHandler(.allow) }
+                      return
+                  }
+                  decisionHandler(.cancel)
+                  if action.navigationType == .linkActivated, url.scheme == "https",
+                     url.user == nil, url.password == nil, let host = url.host {
+                      ask("Внешняя ссылка", "Открыть \(host) в браузере?", "Открыть") { ok in
+                          if ok { UIApplication.shared.open(url) }
+                      }
+                  }
+              }
+
+              func webView(_ webView: WKWebView, decidePolicyFor response: WKNavigationResponse,
+                           decisionHandler: @escaping @MainActor @Sendable (WKNavigationResponsePolicy) -> Void) {
+                  guard let site, site.acceptsFile(response.response.url) else { decisionHandler(.cancel); return }
+                  let http = response.response as? HTTPURLResponse
+                  let attachment = http?.value(forHTTPHeaderField: "Content-Disposition")?.lowercased().hasPrefix("attachment") == true
+                  if attachment || !response.canShowMIMEType { decisionHandler(.download); return }
+                  guard site.owns(response.response.url) else { decisionHandler(.cancel); return }
+                  if response.isForMainFrame, let http, http.statusCode >= 400 {
+                      decisionHandler(.cancel)
+                      settings("Страница недоступна (HTTP \(http.statusCode)). Проверь адрес и сервер.")
+                      return
+                  }
+                  decisionHandler(.allow)
+              }
+
+              func webView(_ webView: WKWebView, navigationAction: WKNavigationAction, didBecome download: WKDownload) {
+                  download.delegate = self
+              }
+              func webView(_ webView: WKWebView, navigationResponse: WKNavigationResponse, didBecome download: WKDownload) {
+                  download.delegate = self
+              }
+
+              func download(_ download: WKDownload, decideDestinationUsing response: URLResponse,
+                            suggestedFilename: String, completionHandler: @escaping @MainActor @Sendable (URL?) -> Void) {
+                  guard site?.acceptsFile(response.url) == true else { completionHandler(nil); return }
+                  let folder = inbox.appendingPathComponent(UUID().uuidString, isDirectory: true)
+                  do {
+                      try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                      let name = (suggestedFilename as NSString).lastPathComponent
+                      let file = folder.appendingPathComponent(["", "/", ".", ".."].contains(name) ? "Вложение" : name)
+                      transfers[ObjectIdentifier(download)] = file
+                      completionHandler(file)
+                  } catch { completionHandler(nil) }
+              }
+
+              func downloadDidFinish(_ download: WKDownload) {
+                  guard let file = transfers.removeValue(forKey: ObjectIdentifier(download)) else { return }
+                  share(file)
+              }
+
+              private func share(_ file: URL) {
+                  guard !chat.isHidden else { try? FileManager.default.removeItem(at: file.deletingLastPathComponent()); return }
+                  if presentedViewController != nil || view.window?.windowScene?.activationState != .foregroundActive {
+                      DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in self?.share(file) }
+                      return
+                  }
+                  let sheet = UIActivityViewController(activityItems: [file], applicationActivities: nil)
+                  sheet.popoverPresentationController?.sourceView = tools
+                  sheet.popoverPresentationController?.sourceRect = tools.bounds
+                  sheet.completionWithItemsHandler = { _, _, _, _ in
+                      try? FileManager.default.removeItem(at: file.deletingLastPathComponent())
+                  }
+                  present(sheet, animated: true)
+              }
+
+              func download(_ download: WKDownload, didFailWithError error: Error, resumeData: Data?) {
+                  if let file = transfers.removeValue(forKey: ObjectIdentifier(download)) {
+                      try? FileManager.default.removeItem(at: file.deletingLastPathComponent())
+                  }
+                  guard presentedViewController == nil, !chat.isHidden else { return }
+                  let alert = UIAlertController(title: "Не удалось скачать файл", message: error.localizedDescription, preferredStyle: .alert)
+                  alert.addAction(UIAlertAction(title: "ОК", style: .default))
+                  present(alert, animated: true)
+              }
+          }
+          END_SWIFT
+      - name: Test and build iPhone IPA
+        shell: bash
+        run: bash build.sh
+      - name: Save IPA for Sideloadly
+        uses: actions/upload-artifact@v7
+        with:
+          path: Krutyashka.ipa
+          archive: false
+          if-no-files-found: error
+          retention-days: 7
