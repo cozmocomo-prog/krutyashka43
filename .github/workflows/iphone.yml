@@ -1,4 +1,4 @@
-name: Krutyashka iPhone
+name: Krutyashka iPhone Calls
 on:
   push:
     paths:
@@ -93,7 +93,28 @@ jobs:
                   precondition(ServerInfo.parse(Data(config.utf8))?.version == "18.0.0")
                   precondition(ServerInfo.parse(Data("<html>".utf8)) == nil)
                   precondition(ServerInfo.parse(Data("{}".utf8)) == nil)
-                  print("Server checks passed")
+                  let header = VoiceProtocol.packetHeader("voice",stream:1,sequence:5,time:9.25)!
+                  precondition(header.hasPrefix("451-"))
+                  let values = VoiceProtocol.array(header)!
+                  precondition(values[0] as? String == "call:relay")
+                  let fields = values[1] as! [String:Any]
+                  precondition(fields["callId"] as? String == "voice")
+                  precondition((fields["chunk"] as? [String:Any])?["_placeholder"] as? Bool == true)
+                  precondition(VoiceProtocol.ackNumber(#"43123[{"ok":true}]"#) == 123)
+                  precondition(VoiceProtocol.ackNumber("42[]") == nil)
+                  for rate in [8000,16000,24000,44100,48000] {
+                      let encoder = VoiceFrames()
+                      var n = 0
+                      let input = [Float](repeating:0.5,count:rate)
+                      input.withUnsafeBufferPointer { p in
+                          encoder.write(p.baseAddress!, count:rate,rate:Double(rate)) { bytes in
+                              precondition(bytes.count == 960 && bytes[1] >= 63 && bytes[1] <= 64)
+                              n += 1
+                          }
+                      }
+                      precondition(n == 50)
+                  }
+                  print("Server, Socket.IO and PCM checks passed")
               }
           }
           END_OF_SOURCE
@@ -108,9 +129,11 @@ jobs:
               CFBundleExecutable='Krutyashka', CFBundlePackageType='APPL',
               CFBundleIdentifier='io.krutyashka.universe.ios',
               CFBundleVersion=str(int(os.getenv('GITHUB_RUN_NUMBER','1'))),
-              CFBundleShortVersionString='18.0.0', CFBundleInfoDictionaryVersion='6.0',
+              CFBundleShortVersionString='18.1.0', CFBundleInfoDictionaryVersion='6.0',
               CFBundleDevelopmentRegion='ru', CFBundleLocalizations=['ru'],
               CFBundleSupportedPlatforms=['iPhoneOS'], MinimumOSVersion='16.4',
+              UIBackgroundModes=['audio','voip'],
+              CFBundleURLTypes=[dict(CFBundleURLName="io.krutyashka.universe.ios.calls",CFBundleURLSchemes=["krutyashkacall"])],
               UIDeviceFamily=[1], LSRequiresIPhoneOS=True, UIRequiredDeviceCapabilities=['arm64'],
               CFBundleIcons=dict(CFBundlePrimaryIcon=dict(CFBundleIconFiles=icons)),
               CFBundleIconFiles=icons, UILaunchScreen={},
@@ -130,16 +153,16 @@ jobs:
           cd "$(dirname "$0")"
           work=$(mktemp -d)
           trap 'rm -rf "$work"' EXIT
-          cp Server.swift Tests.swift App.swift Mark.png make_info.py "$work/"
+          cp Server.swift Tests.swift App.swift Voice*.swift Phone.js Mark.png make_info.py "$work/"
           output="$PWD/Krutyashka.ipa"
           cd "$work"
           xcodebuild -version
-          xcrun --sdk macosx swiftc -swift-version 5 -parse-as-library Server.swift Tests.swift -o check
+          xcrun --sdk macosx swiftc -swift-version 5 -parse-as-library Server.swift VoiceProtocol.swift Tests.swift -o check
           ./check
           python3 make_info.py
           app=Payload/Krutyashka.app
           plutil -lint "$app/Info.plist"
-          cp Mark.png "$app/Mark.png"
+          cp Mark.png Phone.js "$app/"
           cp Mark.png "$app/Icon60@3x.png"
           sips -z 120 120 Mark.png --out "$app/Icon60@2x.png" >/dev/null
           cp "$app/Icon60@2x.png" "$app/Icon40@3x.png"
@@ -147,8 +170,8 @@ jobs:
           sdk=$(xcrun --sdk iphoneos --show-sdk-path)
           xcrun --sdk iphoneos swiftc -swift-version 5 -parse-as-library -O -whole-module-optimization \
               -sdk "$sdk" -target arm64-apple-ios16.4 -module-name Krutyashka \
-              -framework Foundation -framework UIKit -framework WebKit \
-              Server.swift App.swift -o "$app/Krutyashka"
+              -framework Foundation -framework UIKit -framework WebKit -framework AVFoundation -framework CallKit \
+              Server.swift Voice*.swift App.swift -o "$app/Krutyashka"
           if codesign -d "$app/Krutyashka" >/dev/null 2>&1; then
               codesign --remove-signature "$app/Krutyashka"
           fi
@@ -163,6 +186,7 @@ jobs:
           base = "Payload/Krutyashka.app/"
           with zipfile.ZipFile("Krutyashka.ipa") as z:
               info = plistlib.loads(z.read(base+"Info.plist"))
+              assert "audio" in info["UIBackgroundModes"] and z.read(base+"Phone.js")
               executable = z.getinfo(base+info["CFBundleExecutable"])
               assert executable.file_size > 16384 and (executable.external_attr >> 16) & stat.S_IXUSR
               assert info["UIDeviceFamily"] == [1] and info["CFBundleSupportedPlatforms"] == ["iPhoneOS"]
@@ -247,11 +271,12 @@ jobs:
           V/eaWxTB5QzB5CrB5RZz5C64rAUm0/TcW10sqjkLMGvDZe2ZtdoCXK4EJqdn1jJf3lPcXd58rhG8
           Y+P/pBXuEjAfqUUAAAAASUVORK5CYII=
           END_PNG
-      - name: Write Swift code 1
+      - name: Write App.swift part 1
         shell: bash
         run: |
-          cat > App.swift <<'END_SWIFT'
+          cat > App.swift <<'END_PART'
           import UIKit
+          import AVFoundation
           import WebKit
 
           @main
@@ -266,6 +291,10 @@ jobs:
 
           final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
               var window: UIWindow?
+              func scene(_ scene: UIScene, openURLContexts contexts: Set<UIOpenURLContext>) {
+                  guard contexts.contains(where: { $0.url.absoluteString == "krutyashkacall://open" }) else { return }
+                  (window?.rootViewController as? Messenger)?.checkForCall()
+              }
               func scene(_ scene: UIScene, willConnectTo session: UISceneSession, options: UIScene.ConnectionOptions) {
                   guard let scene = scene as? UIWindowScene else { return }
                   let window = UIWindow(windowScene: scene)
@@ -275,7 +304,7 @@ jobs:
               }
           }
 
-          private final class NoRedirect: NSObject, URLSessionTaskDelegate {
+          final class NoRedirect: NSObject, URLSessionTaskDelegate {
               func urlSession(_ session: URLSession, task: URLSessionTask,
                               willPerformHTTPRedirection response: HTTPURLResponse,
                               newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
@@ -283,7 +312,165 @@ jobs:
               }
           }
 
-          final class Messenger: UIViewController, WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate, UITextFieldDelegate {
+          final class Messenger: UIViewController, WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate, UITextFieldDelegate, WKScriptMessageHandler {
+              func checkForCall() {
+                  // A link may open the app but never identifies, places or accepts a call.
+                  phone.foreground()
+                  if let page = web, site?.owns(page.url) == true {
+                      page.evaluateJavaScript("document.dispatchEvent(new Event('visibilitychange'))",completionHandler:nil)
+                  }
+              }
+              private var reloadAfterCall = false
+              private let phone = VoiceCalls()
+              private var account = ""
+              private let voiceStrip = UIStackView()
+              private let voiceTitle = UILabel()
+              private let muteButton = UIButton(type:.system)
+              private let speakerButton = UIButton(type:.system)
+              private let endButton = UIButton(type:.system)
+              private var modeKey: String {
+                  "voiceMode." + (site?.root.absoluteString ?? "") + "." + account
+              }
+              private func message(_ text: String) {
+                  guard presentedViewController == nil, view.window != nil else { return }
+                  let dialog = UIAlertController(title:"Крутяшка",message:text,preferredStyle:.alert)
+                  dialog.addAction(UIAlertAction(title:"ОК",style:.default))
+                  present(dialog,animated:true)
+              }
+              private func setupVoice() {
+                  voiceStrip.isHidden = true
+                  voiceStrip.backgroundColor = .secondarySystemBackground
+                  voiceStrip.layer.cornerRadius = 14
+                  voiceStrip.isLayoutMarginsRelativeArrangement = true
+                  voiceStrip.directionalLayoutMargins = NSDirectionalEdgeInsets(top:0,leading:12,bottom:0,trailing:4)
+                  voiceStrip.translatesAutoresizingMaskIntoConstraints = false
+                  voiceTitle.font = .systemFont(ofSize:13,weight:.semibold)
+                  voiceTitle.numberOfLines = 2
+                  voiceTitle.setContentCompressionResistancePriority(.defaultLow,for:.horizontal)
+                  voiceStrip.addArrangedSubview(voiceTitle)
+                  for button in [muteButton,speakerButton,endButton] {
+                      voiceStrip.addArrangedSubview(button)
+                      button.widthAnchor.constraint(equalToConstant:46).isActive = true
+                  }
+                  endButton.tintColor = .systemRed
+                  endButton.setImage(UIImage(systemName:"phone.down.fill"),for:.normal)
+                  endButton.accessibilityLabel = "Завершить"
+                  muteButton.addAction(UIAction { [weak self] _ in self?.phone.toggleMute() },for:.touchUpInside)
+                  speakerButton.addAction(UIAction { [weak self] _ in self?.phone.toggleSpeaker() },for:.touchUpInside)
+                  endButton.addAction(UIAction { [weak self] _ in self?.phone.hangup() },for:.touchUpInside)
+                  chat.addSubview(voiceStrip)
+                  NSLayoutConstraint.activate([
+                      voiceStrip.leadingAnchor.constraint(equalTo:chat.leadingAnchor,constant:6),
+                      voiceStrip.trailingAnchor.constraint(equalTo:chat.trailingAnchor,constant:-6),
+                      voiceStrip.topAnchor.constraint(equalTo:chat.topAnchor),
+                      voiceStrip.heightAnchor.constraint(equalToConstant:44)
+                  ])
+                  phone.notice = { [weak self] text in self?.message(text) }
+                  phone.updated = { [weak self] in self?.updateVoice() }
+                  phone.fallback = { [weak self] id in
+                      guard let self, let page = self.web, self.site?.owns(page.url) == true else { return }
+                      page.callAsyncJavaScript("window.krIOS?.fallback(id)", arguments:["id":id],in:nil,in:.page) { _ in }
+                  }
+              }
+
+              private func updateVoice() {
+                  if reloadAfterCall && !phone.inCall {
+                      reloadAfterCall = false
+                      web?.reload()
+                  }
+                  voiceStrip.isHidden = !phone.inCall
+                  tools.superview?.isHidden = phone.inCall
+                  voiceTitle.text = phone.label
+                  muteButton.setImage(UIImage(systemName:phone.isMuted ? "mic.slash.fill" : "mic.fill"),for:.normal)
+                  muteButton.accessibilityLabel = phone.isMuted ? "Включить микрофон" : "Выключить микрофон"
+                  speakerButton.setImage(UIImage(systemName:phone.isLoud ? "speaker.wave.3.fill" : "speaker.fill"),for:.normal)
+                  speakerButton.accessibilityLabel = phone.isLoud ? "Выключить громкую связь" : "Громкая связь"
+                  speakerButton.isEnabled = phone.canTalk
+                  muteButton.isEnabled = phone.canTalk
+                  if let page = web, site?.owns(page.url) == true {
+                      page.evaluateJavaScript("window.krIOS?.update(\(phone.enabled),\(phone.ready),\(phone.inCall))",completionHandler:nil)
+                  }
+                  barTitle.text = (phone.enabled ? (phone.ready ? "☎︎ " : "Подключаем звонки · ") : "") + serverTitle
+              }
+
+              private var serverTitle = ""
+              private func enableVoice() {
+                  guard !account.isEmpty, let site, let web, site.owns(web.url) else { return }
+                  phone.enable(site,web.configuration.websiteDataStore.httpCookieStore)
+                  updateVoice()
+              }
+              private func voiceMode() {
+                  guard !account.isEmpty else { message("Сначала войди в аккаунт Крутяшки."); return }
+                  guard !phone.inCall else { return }
+                  if phone.enabled {
+                      ask("Фоновые аудиозвонки включены", "Вернуться к обычным звонкам на странице мессенджера?", "Выключить") { [weak self] ok in
+                          guard let self, ok else { return }
+                          UserDefaults.standard.removeObject(forKey:self.modeKey)
+                          self.phone.disable()
+                      }
+                      return
+                  }
+                  let key = modeKey
+                  ask("Фоновые аудиозвонки", "Личные аудиозвонки будут идти через сервер Крутяшки. Сервер получает звук обоих участников без сквозного шифрования. Предупреди собеседника. Для звонков в закрытом приложении отдельно включи уведомления через Safari.", "Включить") { [weak self] ok in
+                      guard let self, ok, key == self.modeKey else { return }
+                      AVAudioSession.sharedInstance().requestRecordPermission { [weak self] allowed in
+                          DispatchQueue.main.async {
+          END_PART
+      - name: Write App.swift part 2
+        shell: bash
+        run: |
+          cat >> App.swift <<'END_PART'
+                              guard let self, key == self.modeKey else { return }
+                              if !allowed { self.message("Разреши доступ к микрофону в настройках iPhone."); return }
+                              UserDefaults.standard.set(true,forKey:key)
+                              self.enableVoice()
+                          }
+                      }
+                  }
+              }
+
+              private func showPush() {
+                  guard let site else { return }
+                  ask("Когда приложение закрыто", "Открой сайт в Safari и выбери «Поделиться» → «На экран Домой». Запусти новую иконку, войди в тот же аккаунт и нажми «Звонки» → «Звонки вне сети» → «Включить». Касание уведомления откроет веб-версию.\n\n" + site.root.absoluteString, "Скопировать адрес") { ok in
+                      if ok { UIPasteboard.general.string = site.root.absoluteString }
+                  }
+              }
+
+              func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+                  guard message.name == "phone", let page = web, message.webView === page,
+                        let site, site.owns(page.url), message.frameInfo.isMainFrame,
+                        message.frameInfo.securityOrigin.protocol == "https",
+                        message.frameInfo.securityOrigin.host.lowercased() == site.root.host,
+                        (message.frameInfo.securityOrigin.port == 0 ? 443 : message.frameInfo.securityOrigin.port) == (site.root.port ?? 443),
+                        let data = message.body as? [String:String], let kind = data["kind"] else { return }
+                  switch kind {
+                  case "account":
+                      let id = data["id"] ?? ""
+                      if account != id {
+                          phone.disable()
+                          account = id
+                      }
+                      if !id.isEmpty, UserDefaults.standard.bool(forKey:modeKey),
+                         AVAudioSession.sharedInstance().recordPermission == .granted { enableVoice() }
+                      updateVoice()
+                  case "dial":
+                      guard phone.enabled, phone.ready, !phone.inCall,
+                            let id = data["id"], UUID(uuidString:id) != nil,
+                            let raw = data["name"], !raw.isEmpty else { return }
+                      let name = String(raw.prefix(60))
+                      let key = modeKey
+                      ask("Позвонить?", name + " · звук через " + site.name, "Позвонить") { [weak self] ok in
+                          guard let self, ok, key == self.modeKey, self.phone.enabled else { return }
+                          self.phone.dial(id,name)
+                      }
+                  case "push": showPush()
+                  case "check":
+                      phone.foreground()
+                      updateVoice()
+                  default: break
+                  }
+              }
+
               private let key = "chatServer"
               private let accent = UIColor(red: 0.42, green: 0.30, blue: 0.92, alpha: 1)
               private let address = UITextField()
@@ -320,6 +507,7 @@ jobs:
                   }
                   buildSetup()
                   buildBar()
+                  setupVoice()
                   chat.isHidden = true
                   if let saved = UserDefaults.standard.string(forKey: key) {
                       address.text = saved
@@ -339,7 +527,7 @@ jobs:
                   title.font = .systemFont(ofSize: 34, weight: .heavy)
                   title.textAlignment = .center
                   let caption = UILabel()
-                  caption.text = "U N I V E R S E    ·    1 8 . 0"
+                  caption.text = "U N I V E R S E    ·    1 8 . 1"
                   caption.font = .systemFont(ofSize: 12, weight: .bold)
                   caption.textColor = accent
                   caption.textAlignment = .center
@@ -372,6 +560,11 @@ jobs:
                   button.imagePadding = 10
                   connect.configuration = button
                   connect.heightAnchor.constraint(greaterThanOrEqualToConstant: 52).isActive = true
+          END_PART
+      - name: Write App.swift part 3
+        shell: bash
+        run: |
+          cat >> App.swift <<'END_PART'
                   connect.addTarget(self, action: #selector(start), for: .touchUpInside)
                   status.numberOfLines = 0
                   status.textAlignment = .center
@@ -411,16 +604,13 @@ jobs:
                   barTitle.font = .systemFont(ofSize: 13, weight: .semibold)
                   barTitle.textColor = .secondaryLabel
                   barTitle.lineBreakMode = .byTruncatingMiddle
-          END_SWIFT
-      - name: Write Swift code 2
-        shell: bash
-        run: |
-          cat >> App.swift <<'END_SWIFT'
                   tools.setImage(UIImage(systemName: "ellipsis.circle"), for: .normal)
                   tools.accessibilityLabel = "Настройки подключения"
                   tools.widthAnchor.constraint(equalToConstant: 44).isActive = true
                   tools.showsMenuAsPrimaryAction = true
                   tools.menu = UIMenu(children: [
+                      UIAction(title: "Фоновые аудиозвонки", image: UIImage(systemName:"phone.fill")) { [weak self] _ in self?.voiceMode() },
+                      UIAction(title: "Звонки при закрытом приложении", image: UIImage(systemName:"bell")) { [weak self] _ in self?.showPush() },
                       UIAction(title: "Обновить", image: UIImage(systemName: "arrow.clockwise")) { [weak self] _ in
                           self?.web?.reloadFromOrigin()
                       },
@@ -482,6 +672,10 @@ jobs:
               }
 
               private func settings(_ message: String? = nil) {
+                  reloadAfterCall = false
+                  phone.disable()
+                  account = ""
+                  web?.configuration.userContentController.removeScriptMessageHandler(forName:"phone")
                   web?.navigationDelegate = nil
                   web?.uiDelegate = nil
                   web?.stopLoading()
@@ -500,7 +694,7 @@ jobs:
                   config.allowsInlineMediaPlayback = true
                   config.allowsPictureInPictureMediaPlayback = true
                   config.mediaTypesRequiringUserActionForPlayback = []
-                  config.applicationNameForUserAgent = "Krutyashka/18.0"
+                  config.applicationNameForUserAgent = "Krutyashka/18.1"
                   let fix = """
                   (() => {
                     const css = document.createElement('style');
@@ -511,8 +705,18 @@ jobs:
                         setTimeout(() => { if (document.activeElement === e.target) e.target.scrollIntoView({block:'nearest'}); }, 350);
                     });
                   })();
+          END_PART
+      - name: Write App.swift part 4
+        shell: bash
+        run: |
+          cat >> App.swift <<'END_PART'
                   """
                   config.userContentController.addUserScript(WKUserScript(source: fix, injectionTime: .atDocumentEnd, forMainFrameOnly: true))
+                  if let js = Bundle.main.url(forResource:"Phone",withExtension:"js"),
+                     let script = try? String(contentsOf:js,encoding:.utf8) {
+                      config.userContentController.add(self,name:"phone")
+                      config.userContentController.addUserScript(WKUserScript(source:script,injectionTime:.atDocumentEnd,forMainFrameOnly:true))
+                  }
                   let page = WKWebView(frame: .zero, configuration: config)
                   page.navigationDelegate = self
                   page.uiDelegate = self
@@ -529,7 +733,8 @@ jobs:
                   site = target
                   web = page
                   address.text = target.root.absoluteString
-                  barTitle.text = target.name + "  ·  " + String(info.version.prefix(14))
+                  serverTitle = target.name + "  ·  " + String(info.version.prefix(14))
+                  barTitle.text = serverTitle
                   setup.isHidden = true
                   chat.isHidden = false
                   page.load(URLRequest(url: target.root, timeoutInterval: 25))
@@ -555,6 +760,7 @@ jobs:
                   failed(webView, error)
               }
               func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+                  if phone.inCall { reloadAfterCall = true; return }
                   if webView === web { settings("iOS остановила страницу. Подключись ещё раз.") }
               }
 
@@ -576,11 +782,6 @@ jobs:
                            initiatedByFrame frame: WKFrameInfo, type: WKMediaCaptureType,
                            decisionHandler: @escaping @MainActor @Sendable (WKPermissionDecision) -> Void) {
                   let port = origin.port == 0 ? 443 : origin.port
-          END_SWIFT
-      - name: Write Swift code 3
-        shell: bash
-        run: |
-          cat >> App.swift <<'END_SWIFT'
                   guard let site, frame.isMainFrame, site.owns(webView.url), origin.protocol == "https",
                         origin.host.lowercased() == site.root.host, port == (site.root.port ?? 443)
                   else { decisionHandler(.deny); return }
@@ -649,6 +850,11 @@ jobs:
 
               private func share(_ file: URL) {
                   guard !chat.isHidden else { try? FileManager.default.removeItem(at: file.deletingLastPathComponent()); return }
+          END_PART
+      - name: Write App.swift part 5
+        shell: bash
+        run: |
+          cat >> App.swift <<'END_PART'
                   if presentedViewController != nil || view.window?.windowScene?.activationState != .foregroundActive {
                       DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in self?.share(file) }
                       return
@@ -672,7 +878,801 @@ jobs:
                   present(alert, animated: true)
               }
           }
-          END_SWIFT
+          END_PART
+      - name: Write VoiceCalls.swift part 1
+        shell: bash
+        run: |
+          cat > VoiceCalls.swift <<'END_PART'
+          import UIKit
+          import WebKit
+          import CallKit
+          import AVFoundation
+
+          // The provider delegate and all channel events run on the main queue.
+          final class VoiceCalls: NSObject, CXProviderDelegate {
+              private let provider: CXProvider
+              private let controller = CXCallController()
+              private let wire = VoiceSocket()
+              private let audio = VoiceAudio()
+              private var site: Server?
+              private var store: WKHTTPCookieStore?
+              private var systemID: UUID?
+              private var serverID: String?
+              private var recipient = ""
+              private var title = ""
+              private var incoming = false
+              private var active = false
+              private var activated = false
+              private var resuming = false
+              private var token: String?
+              private var reconnectUntil = Date.distantPast
+              private var waitingAnswer: CXAnswerCallAction?
+              private var expiry: Date?
+              private var status = ""
+              private var muted = false
+              private var loud = false
+              var notice: ((String) -> Void)?
+              var updated: (() -> Void)?
+              var fallback: ((String) -> Void)?
+              var inCall: Bool { systemID != nil }
+              var ready: Bool { wire.ready }
+              var enabled: Bool { site != nil }
+              var isMuted: Bool { muted }
+              var isLoud: Bool { loud }
+              var canTalk: Bool { active && !resuming }
+              var label: String { inCall ? title + " · " + status : "" }
+
+              override init() {
+                  let config = CXProviderConfiguration(localizedName: "Крутяшка")
+                  config.supportedHandleTypes = [.generic]
+                  config.supportsVideo = false
+                  config.includesCallsInRecents = false
+                  config.maximumCallGroups = 1
+                  config.maximumCallsPerCallGroup = 1
+                  provider = CXProvider(configuration:config)
+                  super.init()
+                  provider.setDelegate(self, queue:.main)
+                  wire.onOpen = { [weak self] in self?.opened() }
+                  wire.onClose = { [weak self] in self?.lost() }
+                  wire.onEvent = { [weak self] name, body in self?.event(name,body) }
+                  wire.onAudio = { [weak self] id, data in
+                      guard let self, self.canTalk, self.serverID == id, self.activated else { return }
+                      self.audio.play(data)
+                  }
+                  audio.emit = { [weak self] data in
+                      guard let self, self.canTalk, self.activated, !self.muted, let id = self.serverID else { return }
+                      self.wire.audio(data,id:id)
+                  }
+                  NotificationCenter.default.addObserver(self,selector:#selector(foreground),
+                      name:UIApplication.didBecomeActiveNotification,object:nil)
+                  NotificationCenter.default.addObserver(self,selector:#selector(routeChanged),
+                      name:AVAudioSession.routeChangeNotification,object:nil)
+              }
+
+              func enable(_ target: Server, _ cookies: WKHTTPCookieStore) {
+                  site = target
+                  store = cookies
+                  connect()
+              }
+
+              func disable() {
+                  site = nil
+                  store = nil
+                  if inCall { finish(.remoteEnded, send:true) }
+                  wire.close()
+                  updated?()
+              }
+
+              private func connect() {
+                  guard let site, let store else { return }
+                  wire.open(site,store)
+              }
+
+              @objc func foreground() {
+                  if let expiry, expiry <= Date(), !active { finish(.unanswered); return }
+                  if wire.ready { wire.ping() } else { connect() }
+                  if canTalk && activated { startAudio() }
+              }
+
+              @objc private func routeChanged() {
+                  DispatchQueue.main.asyncAfter(deadline:.now()+0.35) { [weak self] in
+                      guard let self, self.canTalk, self.activated else { return }
+                      self.startAudio()
+                  }
+              }
+
+              private func show(_ text: String) {
+                  status = text
+                  updated?()
+              }
+              private func opened() {
+                  updated?()
+                  guard resuming, let id = serverID, let token else { return }
+                  wire.send("call:resume",["callId":id,"token":token]) { [weak self] response in
+                      guard let self, self.serverID == id, self.resuming else { return }
+                      if response["ok"] as? Bool != true {
+                          self.wire.close()
+                          self.lost()
+                          return
+                      }
+                      self.resuming = false
+                      self.signalRelay()
+                      self.show("На связи")
+                      self.startAudio()
+                  }
+              }
+
+              private func lost() {
+                  if active, token != nil {
+                      if !resuming {
+                          resuming = true
+                          reconnectUntil = Date().addingTimeInterval(14)
+                          let previous = systemID
+                          DispatchQueue.main.asyncAfter(deadline:.now()+14) { [weak self] in
+                              guard let self, self.systemID == previous, self.resuming else { return }
+                              self.finish(.failed)
+                          }
+                      }
+                      if Date() >= reconnectUntil { finish(.failed) }
+                      else { show("Восстановление связи…") }
+                  } else if inCall { finish(.failed) }
+                  updated?()
+                  DispatchQueue.main.asyncAfter(deadline:.now() + (inCall ? 0.6 : 4)) { [weak self] in
+                      guard let self, self.inCall || UIApplication.shared.applicationState == .active else { return }
+                      self.connect()
+                  }
+              }
+
+          END_PART
+      - name: Write VoiceCalls.swift part 2
+        shell: bash
+        run: |
+          cat >> VoiceCalls.swift <<'END_PART'
+              func dial(_ id: String, _ name: String) {
+                  guard wire.ready, !inCall else { notice?("Нет соединения для звонка"); return }
+                  let uuid = UUID()
+                  systemID = uuid
+                  title = name
+                  recipient = id
+                  incoming = false
+                  show("Вызов")
+                  let action = CXStartCallAction(call:uuid,handle:CXHandle(type:.generic,value:name))
+                  action.isVideo = false
+                  request(action,for:uuid)
+                  armTimeout(uuid, Date().addingTimeInterval(95))
+              }
+
+              private func request(_ action: CXCallAction, for uuid: UUID) {
+                  controller.request(CXTransaction(action:action)) { [weak self] error in
+                      guard error != nil else { return }
+                      DispatchQueue.main.async {
+                          guard let self, self.systemID == uuid else { return }
+                          if action is CXStartCallAction || action is CXEndCallAction { self.finish(.failed, send:true) }
+                          self.notice?("iOS не выполнила команду звонка.")
+                      }
+                  }
+              }
+              func hangup() {
+                  if let uuid = systemID { request(CXEndCallAction(call:uuid),for:uuid) }
+              }
+              func toggleMute() {
+                  if let uuid = systemID { request(CXSetMutedCallAction(call:uuid,muted:!muted),for:uuid) }
+              }
+              func toggleSpeaker() {
+                  guard canTalk, activated else { return }
+                  do {
+                      try AVAudioSession.sharedInstance().overrideOutputAudioPort(loud ? .none : .speaker)
+                      loud.toggle()
+                      updated?()
+                  } catch { notice?("Не удалось переключить динамик") }
+              }
+
+              private func armTimeout(_ uuid: UUID, _ limit: Date) {
+                  expiry = limit
+                  DispatchQueue.main.asyncAfter(deadline:.now()+max(0,limit.timeIntervalSinceNow)) { [weak self] in
+                      guard let self, self.systemID == uuid, !self.active else { return }
+                      self.finish(.unanswered)
+                  }
+              }
+
+              private func invite(_ id: String, _ data: VoiceSocket.Body) {
+                  guard enabled, !inCall, data["video"] as? Bool == false,
+                        let uuid = UUID(uuidString:id), let from = data["from"] as? VoiceSocket.Body,
+                        let ms = data["expiresAt"] as? Double, let name = from["displayName"] as? String else { return }
+                  let end = Date(timeIntervalSince1970: ms / 1000)
+                  guard end > Date() else { return }
+                  incoming = true
+                  serverID = id
+                  systemID = uuid
+                  title = String(name.prefix(60))
+                  let update = CXCallUpdate()
+                  update.localizedCallerName = title
+                  update.remoteHandle = CXHandle(type:.generic,value:title)
+                  update.hasVideo = false
+                  update.supportsHolding = false
+                  update.supportsGrouping = false
+                  update.supportsUngrouping = false
+                  update.supportsDTMF = false
+                  show("Входящий")
+                  armTimeout(uuid,end)
+                  provider.reportNewIncomingCall(with:uuid,update:update) { [weak self] error in
+                      DispatchQueue.main.async {
+                          guard let self else { return }
+                          if self.systemID != uuid {
+                              if error == nil { self.provider.reportCall(with:uuid,endedAt:Date(),reason:.remoteEnded) }
+                              return
+                          }
+                          if error != nil {
+                              self.clear()
+                              self.fallback?(id)
+                          }
+                      }
+                  }
+              }
+
+              private func event(_ name: String, _ body: VoiceSocket.Body) {
+                  let id = body["callId"] as? String
+                  switch name {
+                  case "call:invite":
+                      if let id { invite(id,body) }
+                  case "call:ringing":
+                      guard let id else { return }
+                      guard let uuid = systemID, !incoming, body["requestId"] as? String == uuid.uuidString
+                      else { wire.send("call:end",["callId":id]); return }
+                      serverID = id
+                      show("Ждём ответа")
+                  case "call:error", "call:busy":
+                      if inCall && !active && !incoming {
+                          finish(.failed)
+                          notice?(name == "call:busy" ? "Собеседник занят" : "Звонок недоступен")
+                      }
+                  default:
+                      guard let id, id == serverID else { return }
+                      switch name {
+                      case "call:accepted": if !incoming { connected(id) }
+                      case "call:end":
+                          let reason = body["reason"] as? String
+                          finish(reason == "other" ? .answeredElsewhere : reason == "timeout" ? .unanswered : .remoteEnded)
+                      case "call:reconnecting": show("Собеседник переподключается")
+                      case "call:resumed": signalRelay(); show("На связи")
+                      case "call:signal":
+                          if (body["data"] as? VoiceSocket.Body)?["type"] as? String == "offer" { signalRelay() }
+                      default: break
+                      }
+                  }
+              }
+
+              private func signalRelay() {
+                  guard let id = serverID, canTalk else { return }
+                  wire.send("call:signal",["callId":id,"data":["type":"relay","active":true] as [String:Any]])
+              }
+              private func connected(_ id: String) {
+                  guard !active, let uuid = systemID else { return }
+                  active = true
+                  expiry = nil
+                  if !incoming { provider.reportOutgoingCall(with:uuid,connectedAt:Date()) }
+                  signalRelay()
+                  wire.send("call:resume-enable",["callId":id]) { [weak self] response in
+                      if self?.serverID == id { self?.token = response["token"] as? String }
+                  }
+                  show("На связи")
+                  startAudio()
+              }
+              private func configure() throws {
+                  let session = AVAudioSession.sharedInstance()
+                  try session.setCategory(.playAndRecord,mode:.voiceChat,options:[.allowBluetooth])
+                  try session.setPreferredIOBufferDuration(0.02)
+              }
+              private func startAudio() {
+                  guard activated, canTalk else { return }
+                  do { try audio.start() }
+                  catch { finish(.failed,send:true); notice?("Не удалось включить звук. Проверь доступ к микрофону.") }
+              }
+          END_PART
+      - name: Write VoiceCalls.swift part 3
+        shell: bash
+        run: |
+          cat >> VoiceCalls.swift <<'END_PART'
+
+              private func clear() {
+                  waitingAnswer?.fail()
+                  waitingAnswer = nil
+                  audio.stop()
+                  muted = false
+                  audio.setMuted(false)
+                  loud = false
+                  serverID = nil
+                  systemID = nil
+                  active = false
+                  activated = false
+                  resuming = false
+                  token = nil
+                  title = ""
+                  recipient = ""
+                  expiry = nil
+                  updated?()
+              }
+              private func finish(_ reason: CXCallEndedReason, send: Bool = false, report: Bool = true) {
+                  guard let uuid = systemID else { return }
+                  if send, let id = serverID {
+                      wire.send(incoming && !active && waitingAnswer == nil ? "call:decline" : "call:end",["callId":id])
+                  }
+                  clear()
+                  if report { provider.reportCall(with:uuid,endedAt:Date(),reason:reason) }
+              }
+
+              func providerDidReset(_ provider: CXProvider) {
+                  finish(.failed,send:true,report:false)
+                  audio.stop()
+              }
+              func provider(_ provider: CXProvider, perform action: CXStartCallAction) {
+                  guard action.callUUID == systemID, wire.ready, !incoming else { action.fail(); return }
+                  do { try configure() } catch { action.fail(); finish(.failed); return }
+                  provider.reportOutgoingCall(with:action.callUUID,startedConnectingAt:Date())
+                  wire.send("call:invite",["toUserId":recipient,"video":false,"callId":action.callUUID.uuidString])
+                  action.fulfill()
+              }
+              func provider(_ provider: CXProvider, perform action: CXAnswerCallAction) {
+                  guard let id = serverID, incoming, action.callUUID == systemID, wire.ready, !active
+                  else { action.fail(); return }
+                  do { try configure() } catch { action.fail(); finish(.failed,send:true); return }
+                  waitingAnswer = action
+                  wire.send("call:accept",["callId":id]) { [weak self] result in
+                      guard let self, self.serverID == id, self.waitingAnswer === action else { return }
+                      guard result["ok"] as? Bool == true else { self.finish(.failed,send:true); return }
+                      self.waitingAnswer = nil
+                      action.fulfill()
+                      self.connected(id)
+                  }
+              }
+              func provider(_ provider: CXProvider, perform action: CXEndCallAction) {
+                  guard action.callUUID == systemID else { action.fail(); return }
+                  finish(.remoteEnded,send:true,report:false)
+                  action.fulfill()
+              }
+              func provider(_ provider: CXProvider, perform action: CXSetMutedCallAction) {
+                  guard action.callUUID == systemID else { action.fail(); return }
+                  muted = action.isMuted
+                  audio.setMuted(muted)
+                  action.fulfill()
+                  updated?()
+              }
+              func provider(_ provider: CXProvider, didActivate audioSession: AVAudioSession) {
+                  activated = true
+                  startAudio()
+              }
+              func provider(_ provider: CXProvider, didDeactivate audioSession: AVAudioSession) {
+                  activated = false
+                  audio.stop()
+              }
+              func provider(_ provider: CXProvider, timedOutPerforming action: CXAction) {
+                  if let action = action as? CXCallAction, action.callUUID == systemID { finish(.failed,send:true) }
+              }
+          }
+          END_PART
+      - name: Write VoiceSocket.swift part 1
+        shell: bash
+        run: |
+          cat > VoiceSocket.swift <<'END_PART'
+          import Foundation
+          import WebKit
+
+          // Reuse only the login for the selected HTTPS origin. Nothing is written to disk.
+          final class VoiceSocket {
+              typealias Body = [String:Any]
+              var onOpen: (() -> Void)?
+              var onClose: (() -> Void)?
+              var onEvent: ((String,Body) -> Void)?
+              var onAudio: ((String,Data) -> Void)?
+              private var session: URLSession?
+              private var task: URLSessionWebSocketTask?
+              private var epoch = UUID()
+              private var pendingAudio: String?
+              private var queue: [URLSessionWebSocketTask.Message] = []
+              private var sending = false
+              private var ackID = 0
+              private var replies: [Int: (Body) -> Void] = [:]
+              private var stream = 0
+              private var sequence = 0
+              private(set) var ready = false
+              private(set) var opening = false
+              private var heartbeat = Date()
+
+              func open(_ site: Server, _ store: WKHTTPCookieStore) {
+                  guard !opening, !ready else { return }
+                  opening = true
+                  let key = epoch
+                  DispatchQueue.main.asyncAfter(deadline:.now()+7) { [weak self] in
+                      if let self, self.epoch == key, !self.ready { self.lost() }
+                  }
+                  store.getAllCookies { [weak self] cookies in
+                      guard let self, self.epoch == key else { return }
+                      let own = cookies.filter {
+                          $0.name == "k6" && $0.isHTTPOnly && $0.path == "/" &&
+                          $0.domain.lowercased() == site.root.host && ($0.expiresDate ?? .distantFuture) > Date()
+                      }
+                      guard own.count == 1, var url = URLComponents(url:site.root,resolvingAgainstBaseURL:false)
+                      else { self.lost(); return }
+                      url.scheme = "wss"
+                      url.path = "/socket.io/"
+                      url.query = "EIO=4&transport=websocket"
+                      guard let address = url.url else { self.lost(); return }
+                      var req = URLRequest(url:address)
+                      req.httpShouldHandleCookies = false
+                      req.allHTTPHeaderFields = HTTPCookie.requestHeaderFields(with:own)
+                      let config = URLSessionConfiguration.ephemeral
+                      config.httpCookieStorage = nil
+                      config.urlCache = nil
+                      let session = URLSession(configuration:config, delegate:NoRedirect(), delegateQueue:nil)
+                      self.session = session
+                      let task = session.webSocketTask(with:req)
+                      self.task = task
+                      task.maximumMessageSize = 1024 * 1024
+                      self.heartbeat = Date()
+                      self.stream = Int.random(in:1...2000000000)
+                      self.sequence = 0
+                      task.resume()
+                      self.read(key)
+                      self.watch(key)
+                  }
+              }
+
+              private func watch(_ key: UUID) {
+                  DispatchQueue.main.asyncAfter(deadline:.now()+5) { [weak self] in
+                      guard let self, self.epoch == key else { return }
+                      if Date().timeIntervalSince(self.heartbeat) > 36 { self.lost() }
+                      else { self.watch(key) }
+                  }
+              }
+
+              func ping() {
+                  let key = epoch
+                  task?.sendPing { [weak self] error in
+                      DispatchQueue.main.async {
+                          guard let self, self.epoch == key else { return }
+                          if error != nil { self.lost() } else { self.heartbeat = Date() }
+                      }
+                  }
+              }
+
+              func close() {
+                  epoch = UUID()
+                  task?.cancel(with:.goingAway,reason:nil)
+                  session?.invalidateAndCancel()
+                  task = nil
+                  session = nil
+                  ready = false
+                  opening = false
+                  replies.removeAll()
+                  pendingAudio = nil
+                  sending = false
+                  queue.removeAll()
+              }
+              private func lost() {
+                  close()
+                  onClose?()
+              }
+
+              private func write(_ items: [URLSessionWebSocketTask.Message]) {
+                  guard task != nil else { return }
+                  queue.append(contentsOf:items)
+                  drain()
+              }
+              private func drain() {
+                  guard !sending, let task, !queue.isEmpty else { return }
+                  sending = true
+                  let key = epoch
+                  task.send(queue.removeFirst()) { [weak self] error in
+                      DispatchQueue.main.async {
+                          guard let self, self.epoch == key else { return }
+                          self.sending = false
+                          if error != nil { self.lost() } else { self.drain() }
+                      }
+                  }
+              }
+
+              func send(_ name: String, _ body: Body, reply: ((Body) -> Void)? = nil) {
+                  guard ready else { reply?([:]); return }
+                  var ack: Int?
+                  if let reply {
+                      ackID += 1
+                      let id = ackID
+                      ack = id
+                      replies[id] = reply
+                      DispatchQueue.main.asyncAfter(deadline:.now()+5) { [weak self] in
+                          self?.replies.removeValue(forKey:id)?([:])
+                      }
+                  }
+                  if let line = VoiceProtocol.event(name, body, ack:ack) { write([.string(line)]) }
+              }
+
+              func audio(_ data: Data, id: String) {
+                  guard ready, queue.count <= 6, data.count == 960,
+                        let line = VoiceProtocol.packetHeader(id,stream:stream,sequence:sequence,
+                                                              time:ProcessInfo.processInfo.systemUptime*1000)
+                  else { return }
+                  sequence += 1
+                  write([.string(line), .data(data)])
+              }
+          END_PART
+      - name: Write VoiceSocket.swift part 2
+        shell: bash
+        run: |
+          cat >> VoiceSocket.swift <<'END_PART'
+
+              private func read(_ key: UUID) {
+                  task?.receive { [weak self] result in
+                      DispatchQueue.main.async {
+                          guard let self, self.epoch == key else { return }
+                          switch result {
+                          case .failure: self.lost(); return
+                          case .success(.string(let text)): self.process(text)
+                          case .success(.data(let data)):
+                              if let id = self.pendingAudio, data.count == 960 { self.onAudio?(id,data) }
+                              self.pendingAudio = nil
+                          @unknown default: break
+                          }
+                          if key == self.epoch { self.read(key) }
+                      }
+                  }
+              }
+
+              private func process(_ text: String) {
+                  if text == "2" { heartbeat = Date(); write([.string("3")]); return }
+                  if text.hasPrefix("0{") { write([.string("40")]); return }
+                  if text.hasPrefix("40"), !ready { ready = true; opening = false; onOpen?(); return }
+                  if text == "1" || text.hasPrefix("41") || text.hasPrefix("44") { lost(); return }
+                  guard let values = VoiceProtocol.array(text) else { return }
+                  if let ack = VoiceProtocol.ackNumber(text) {
+                      replies.removeValue(forKey:ack)?(values.first as? Body ?? [:])
+                      return
+                  }
+                  guard values.count >= 2, let event = values[0] as? String, let body = values[1] as? Body else { return }
+                  if text.hasPrefix("451-"), event == "call:relay" { pendingAudio = body["callId"] as? String }
+                  else if text.hasPrefix("42"), event.hasPrefix("call:") { onEvent?(event,body) }
+              }
+          }
+          END_PART
+      - name: Write VoiceProtocol.swift part 1
+        shell: bash
+        run: |
+          cat > VoiceProtocol.swift <<'END_PART'
+          import Foundation
+
+          // Socket.IO v4, default namespace, one attachment per voice packet.
+          enum VoiceProtocol {
+              static func event(_ name: String, _ body: [String: Any], ack: Int? = nil, binary: Bool = false) -> String? {
+                  guard let data = try? JSONSerialization.data(withJSONObject: [name, body] as [Any]),
+                        let json = String(data: data, encoding: .utf8) else { return nil }
+                  return (binary ? "451-" : "42") + (ack.map { String($0) } ?? "") + json
+              }
+              static func array(_ text: String) -> [Any]? {
+                  guard let i = text.firstIndex(of: "["), let data = String(text[i...]).data(using: .utf8) else { return nil }
+                  return (try? JSONSerialization.jsonObject(with: data)) as? [Any]
+              }
+              static func ackNumber(_ text: String) -> Int? {
+                  guard text.hasPrefix("43"), let i = text.firstIndex(of: "[") else { return nil }
+                  return Int(text[..<i].dropFirst(2))
+              }
+              static func packetHeader(_ id: String, stream: Int, sequence: Int, time: Double) -> String? {
+                  event("call:relay", ["callId":id, "seq":sequence, "stream":stream, "sentMs":time,
+                                       "chunk":["_placeholder":true, "num":0] as [String:Any]], binary:true)
+              }
+          }
+
+          // 20 ms frames, signed mono PCM16 LE, matching web/js/voice-dsp.js.
+          final class VoiceFrames {
+              private var frame = Data()
+              private var phase = 0.0
+              private var sum = 0.0
+
+              func write(_ p: UnsafePointer<Float>, count: Int, rate: Double, deliver: (Data) -> Void) {
+                  guard rate >= 8000, rate <= 192000 else { return }
+                  let ratio = rate / 24000
+                  for i in 0..<count {
+                      var left = 1.0
+                      let sample = p[i].isFinite ? max(-1, min(1, Double(p[i]))) : 0
+                      while left > 1e-8 {
+                          let part = min(left, ratio - phase)
+                          sum += part * sample
+                          phase += part
+                          left -= part
+                          if phase + 1e-8 < ratio { break }
+                          let s = Int16(clamping: Int((32767 * sum / ratio).rounded()))
+                          frame.append(UInt8(truncatingIfNeeded: s))
+                          frame.append(UInt8(truncatingIfNeeded: s >> 8))
+                          phase = 0
+                          sum = 0
+                          if frame.count == 960 { deliver(frame); frame = Data() }
+                      }
+                  }
+              }
+          }
+          END_PART
+      - name: Write VoiceAudio.swift part 1
+        shell: bash
+        run: |
+          cat > VoiceAudio.swift <<'END_PART'
+          import AVFoundation
+          import Foundation
+
+          // Audio is captured only when CallKit has activated an accepted call.
+          final class VoiceAudio {
+              private var engine: AVAudioEngine?
+              private var player: AVAudioPlayerNode?
+              private let format = AVAudioFormat(standardFormatWithSampleRate: 24000, channels: 1)!
+              private var queued = 0
+              private var generation = UUID()
+              private var muted = false
+              var emit: ((Data) -> Void)?
+              var running: Bool { engine?.isRunning == true }
+
+              func setMuted(_ flag: Bool) {
+                  muted = flag
+                  engine?.inputNode.isVoiceProcessingInputMuted = flag
+              }
+
+              func start() throws {
+                  if running { return }
+                  stop()
+                  let next = AVAudioEngine()
+                  let input = next.inputNode
+                  try input.setVoiceProcessingEnabled(true)
+                  let inputFormat = input.outputFormat(forBus: 0)
+                  guard inputFormat.sampleRate >= 8000, inputFormat.channelCount > 0,
+                        inputFormat.commonFormat == .pcmFormatFloat32, !inputFormat.isInterleaved
+                  else { throw NSError(domain:"VoiceAudio",code:1) }
+                  let speaker = AVAudioPlayerNode()
+                  next.attach(speaker)
+                  next.connect(speaker, to: next.mainMixerNode, format: format)
+                  let frames = VoiceFrames()
+                  let epoch = generation
+                  input.isVoiceProcessingInputMuted = muted
+                  input.installTap(onBus: 0, bufferSize: 960, format: nil) { [weak self] buffer, _ in
+                      guard let samples = buffer.floatChannelData?[0] else { return }
+                      let at = ProcessInfo.processInfo.systemUptime
+                      frames.write(samples, count: Int(buffer.frameLength), rate: buffer.format.sampleRate) { data in
+                          DispatchQueue.main.async { [weak self] in
+                              guard let self, self.generation == epoch, !self.muted,
+                                    ProcessInfo.processInfo.systemUptime - at < 0.16 else { return }
+                              self.emit?(data)
+                          }
+                      }
+                  }
+                  engine = next
+                  player = speaker
+                  next.prepare()
+                  do { try next.start() } catch { stop(); throw error }
+              }
+
+              func play(_ data: Data) {
+                  guard running, let player, data.count == 960, queued < 10,
+                        let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 480),
+                        let dst = buffer.floatChannelData?[0] else { return }
+                  buffer.frameLength = 480
+                  data.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) in
+                      for i in 0..<480 {
+                          let n = UInt16(bytes[2*i]) | (UInt16(bytes[2*i+1]) << 8)
+                          dst[i] = Float(Int16(bitPattern:n)) / 32768
+                      }
+                  }
+                  let epoch = generation
+                  queued += 1
+                  player.scheduleBuffer(buffer, completionCallbackType: .dataPlayedBack) { [weak self] _ in
+                      DispatchQueue.main.async { [weak self] in
+                          guard let self, self.generation == epoch else { return }
+                          self.queued = max(0, self.queued - 1)
+                      }
+                  }
+                  if !player.isPlaying && queued >= 3 { player.play() }
+              }
+
+              func stop() {
+                  generation = UUID()
+                  engine?.inputNode.removeTap(onBus: 0)
+                  player?.stop()
+                  engine?.stop()
+                  engine = nil
+                  player = nil
+                  queued = 0
+              }
+          }
+          END_PART
+      - name: Write Phone.js part 1
+        shell: bash
+        run: |
+          cat > Phone.js <<'END_PART'
+          (async () => {
+            const post = data => window.webkit.messageHandlers.phone.postMessage(data);
+            const load = path => import(new URL(path, location.origin).href);
+            const [{ S, A, toast }, { CallManager }] = await Promise.all([load('/js/core.js'), load('/js/calls.js'), load('/js/talk.js')]);
+            const proto = CallManager.prototype;
+            const webStart = proto.start;
+            const webInvite = proto.handleInvite;
+            const webPiP = A.novaPip;
+            let enabled = false, ready = false, busy = false, account, pending, synced = false;
+            function accountChanged() {
+              const next = S.me?.id || '';
+              if (account === next) return;
+              account = next;
+              synced = false;
+              pending = null;
+              enabled = ready = busy = false;
+              post({kind:'account',id:next});
+            }
+            window.krIOS = {
+              update(on,online,calling) { synced = true; enabled = on; ready = online; busy = calling; },
+              fallback(id) {
+                if (pending?.payload.callId !== id) return;
+                const {manager,payload} = pending;
+                pending = null;
+                if (document.visibilityState === 'visible') webInvite.call(manager,payload);
+              }
+            };
+            proto.start = function(peer,video) {
+              if (busy || this.isBusy() || this.state !== 'idle') return toast('Уже идёт звонок или запись');
+              if (!enabled || video) return webStart.call(this,peer,video);
+              if (!ready) return toast('Подключаем звонки iPhone. Повтори через несколько секунд или отключи фоновый режим в меню.');
+              post({kind:'dial',id:peer.id,name:peer.displayName});
+            };
+            proto.handleInvite = function(payload) {
+              accountChanged();
+              if (!payload?.callId || payload.video || (synced && !enabled)) return webInvite.call(this,payload);
+              if (pending?.payload.callId === payload.callId) return;
+              pending = {manager:this,payload};
+              const id = payload.callId;
+              const ended = e => {
+                if (e?.callId !== id) return;
+                if (pending?.payload.callId === id) pending = null;
+                this.socket.off('call:end',ended);
+              };
+              this.socket.on('call:end',ended);
+              post({kind:'check'});
+              setTimeout(() => {
+                if (!enabled && !busy && pending?.payload.callId === id) window.krIOS.fallback(id);
+              },350);
+              setTimeout(() => {
+                if (!busy && pending?.payload.callId === id) window.krIOS.fallback(id);
+              },3500);
+              setTimeout(()=>ended({callId:id}),91000);
+            };
+            A.novaPip = async () => {
+              const v = document.querySelector('#remote');
+              if (!v || v.hidden || !v.videoWidth) return toast('Дождись видео собеседника');
+              try {
+                if (v.webkitSupportsPresentationMode?.('picture-in-picture')) {
+                  v.webkitSetPresentationMode(v.webkitPresentationMode === 'picture-in-picture' ? 'inline' : 'picture-in-picture');
+                  return;
+                }
+                return await webPiP();
+              } catch { toast('На этом iPhone видео поверх окон недоступно'); }
+            };
+            A.callPushToggle = () => post({kind:'push'});
+            document.addEventListener('click',e=>{
+              if (busy && e.target.closest?.('[data-a="groupJoin"],[data-a="groupVideo"],[data-a="record"],[data-a="logout"]')) {
+                e.stopImmediatePropagation();
+                e.preventDefault();
+                toast('Сначала заверши звонок iPhone');
+              }
+            },true);
+            document.addEventListener('visibilitychange', () => {
+              if (!document.hidden) {
+                accountChanged();
+                post({kind:'check'});
+                if (pending && !busy && !enabled) window.krIOS.fallback(pending.payload.callId);
+              }
+            });
+            accountChanged();
+            setInterval(accountChanged,800);
+            const oldLogout = A.logout;
+            if (oldLogout) A.logout = (...args) => {
+              if (busy) return toast('Сначала заверши звонок iPhone');
+              post({kind:'account',id:''});
+              account = undefined;
+              return oldLogout(...args);
+            };
+          })().catch(() => { /* Keep stock web calling when the server uses different modules. */ });
+          END_PART
       - name: Test and build iPhone IPA
         shell: bash
         run: bash build.sh
