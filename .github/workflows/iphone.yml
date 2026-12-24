@@ -150,15 +150,26 @@ jobs:
           cat > build.sh <<'END_OF_SOURCE'
           #!/usr/bin/env bash
           set -euo pipefail
+          stage="Prepare the workspace"
+          report_failure() {
+              local rc=$1 line=$2
+              printf '::error title=Build failed::%s (build.sh line %s, exit %s)\n' "$stage" "$line" "$rc"
+              exit "$rc"
+          }
+          trap 'report_failure "$?" "$LINENO"' ERR
           cd "$(dirname "$0")"
           work=$(mktemp -d)
           trap 'rm -rf "$work"' EXIT
           cp Server.swift Tests.swift App.swift Voice*.swift Phone.js Mark.png make_info.py "$work/"
           output="$PWD/Krutyashka.ipa"
           cd "$work"
+          stage="Select Xcode"
           xcodebuild -version
+          stage="Compile Swift tests"
           xcrun --sdk macosx swiftc -swift-version 5 -parse-as-library Server.swift VoiceProtocol.swift Tests.swift -o check
+          stage="Run Swift tests"
           ./check
+          stage="Prepare app resources"
           python3 make_info.py
           app=Payload/Krutyashka.app
           plutil -lint "$app/Info.plist"
@@ -167,18 +178,23 @@ jobs:
           sips -z 120 120 Mark.png --out "$app/Icon60@2x.png" >/dev/null
           cp "$app/Icon60@2x.png" "$app/Icon40@3x.png"
           sips -z 80 80 Mark.png --out "$app/Icon40@2x.png" >/dev/null
+          stage="Compile for iPhone"
           sdk=$(xcrun --sdk iphoneos --show-sdk-path)
           xcrun --sdk iphoneos swiftc -swift-version 5 -parse-as-library -O -whole-module-optimization \
               -sdk "$sdk" -target arm64-apple-ios16.4 -module-name Krutyashka \
               -framework Foundation -framework UIKit -framework WebKit -framework AVFoundation -framework CallKit \
               Server.swift Voice*.swift App.swift -o "$app/Krutyashka"
+          stage="Prepare unsigned executable"
           if codesign -d "$app/Krutyashka" >/dev/null 2>&1; then
               codesign --remove-signature "$app/Krutyashka"
           fi
           chmod 755 "$app/Krutyashka"
-          xcrun lipo -verify_arch arm64 "$app/Krutyashka"
+          stage="Check iPhone architecture"
+          xcrun lipo "$app/Krutyashka" -verify_arch arm64
+          stage="Check iOS platform"
           xcrun vtool -show-build "$app/Krutyashka" | tee build-info.txt
           grep -Eiq 'platform[[:space:]]+(IOS|2)[[:space:]]*$' build-info.txt
+          stage="Create and verify IPA"
           zip -qr Krutyashka.ipa Payload
           unzip -tq Krutyashka.ipa
           python3 - <<'PY'
@@ -1675,7 +1691,19 @@ jobs:
           END_PART
       - name: Test and build iPhone IPA
         shell: bash
-        run: bash build.sh
+        run: |
+          set -o pipefail
+          if bash build.sh 2>&1 | tee build.log; then
+            exit 0
+          fi
+          python3 - <<'PYREPORT'
+          from pathlib import Path
+          lines = Path('build.log').read_text(errors='replace').splitlines()
+          errors = [s for s in lines if 'error:' in s.lower() or 'fatal error' in s.lower() or 'precondition failed' in s.lower()]
+          for line in (errors or [s for s in lines if not s.startswith('::')][-3:])[:4]:
+              print('::error title=iPhone::' + line[:500].replace('%','%25'))
+          PYREPORT
+          exit 1
       - name: Save IPA for Sideloadly
         uses: actions/upload-artifact@v7
         with:
